@@ -83,6 +83,7 @@ class ClassificationResult(BaseModel):
 class RouteDecision(BaseModel):
     level: Level
     model: str
+    effort: str | None = None
     params: dict[str, Any] = Field(default_factory=dict)
     classification: ClassificationResult
     fallback_used: bool = False

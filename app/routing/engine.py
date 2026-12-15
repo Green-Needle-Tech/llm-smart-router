@@ -47,11 +47,13 @@ class RoutingEngine:
         # Get tier config
         tier = self.config.routing.get_tier(effective_level.value)
         model = forced_model or tier.model
+        effort = getattr(tier, "effort", None)
         params = dict(tier.params)
 
         return RouteDecision(
             level=effective_level,
             model=model,
+            effort=effort,
             params=params,
             classification=classification,
             estimated_cost_usd=None,
@@ -74,7 +76,7 @@ class RoutingEngine:
             tier = self.config.routing.get_tier(level)
             if tier.model == model:
                 return True
-            if model in tier.fallbacks:
+            if model in self.config.routing.get_fallbacks(level):
                 return True
         # Check explicit allowlist
         allowlist = getattr(self.config.routing, "passthrough_model_allowlist", [])

@@ -5,7 +5,7 @@ import json
 import re
 from typing import Any
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 _SK_OR_KEY_RE = re.compile(r'"sk-or-[A-Za-z0-9_-]+"')
 _SK_KEY_RE = re.compile(r'"sk-[A-Za-z0-9]{20,}"')
@@ -310,10 +310,43 @@ class HeuristicsConfig(BaseModel):
     rules: list[HeuristicRule] = Field(default_factory=list)
 
 
+VALID_EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh")
+DEFAULT_EFFORT_LEVEL = "medium"
+
+
+def _normalize_effort(v: str | None) -> str | None:
+    """Validate and normalize an AI model reasoning effort level."""
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError(f"effort must be a string, got {type(v).__name__}")
+    norm = v.strip().lower()
+    if not norm:
+        return None
+    if norm not in VALID_EFFORT_LEVELS:
+        allowed = ", ".join(VALID_EFFORT_LEVELS)
+        raise ValueError(f"Invalid effort level '{v}'. Allowed values: {allowed}")
+    return norm
+
+
+class FallbackModelConfig(BaseModel):
+    """Per-fallback model entry with optional reasoning effort override."""
+    model: str
+    effort: str | None = None
+
+    @field_validator("effort", mode="before")
+    @classmethod
+    def _validate_effort(cls, v: str | None) -> str | None:
+        return _normalize_effort(v)
+
+
 class TierConfig(BaseModel):
     label: str
     model: str
-    fallbacks: list[str] = Field(default_factory=list)
+    # Reasoning effort sent to the upstream provider for this tier's primary
+    # model (and inherited by fallbacks unless overridden). Defaults to "medium".
+    effort: str = DEFAULT_EFFORT_LEVEL
+    fallbacks: list[str | FallbackModelConfig] = Field(default_factory=list)
     params: dict[str, Any] = Field(default_factory=dict)
     max_cost_per_request_usd: float = 1.0
     # "auto" = detect from OpenRouter /v1/models API (max_completion_tokens)
@@ -326,6 +359,29 @@ class TierConfig(BaseModel):
     # Environment variable name holding the API key for this tier.
     # When set, the actual key is read from os.environ at request time.
     api_key_env: str | None = None
+
+    @field_validator("effort", mode="before")
+    @classmethod
+    def _validate_effort(cls, v: str | None) -> str:
+        norm = _normalize_effort(v)
+        return norm if norm is not None else DEFAULT_EFFORT_LEVEL
+
+    def fallback_model_ids(self) -> list[str]:
+        """Return fallback model IDs as plain strings."""
+        return [
+            fb.model if isinstance(fb, FallbackModelConfig) else fb
+            for fb in self.fallbacks
+        ]
+
+    def fallback_specs(self) -> list[tuple[str, str]]:
+        """Return (model_id, effective_effort) pairs for each fallback."""
+        specs: list[tuple[str, str]] = []
+        for fb in self.fallbacks:
+            if isinstance(fb, FallbackModelConfig):
+                specs.append((fb.model, fb.effort or self.effort))
+            else:
+                specs.append((fb, self.effort))
+        return specs
 
 
 class RoutingConfig(BaseModel):
@@ -347,8 +403,16 @@ class RoutingConfig(BaseModel):
     def get_model(self, level: str) -> str:
         return self.get_tier(level).model
 
+    def get_effort(self, level: str) -> str:
+        """Return the tier's configured reasoning effort (default: 'medium')."""
+        return self.get_tier(level).effort
+
     def get_fallbacks(self, level: str) -> list[str]:
-        return self.get_tier(level).fallbacks
+        return self.get_tier(level).fallback_model_ids()
+
+    def get_fallback_specs(self, level: str) -> list[tuple[str, str]]:
+        """Return (model_id, effort) pairs for the tier's fallback chain."""
+        return self.get_tier(level).fallback_specs()
 
     def get_params(self, level: str) -> dict[str, Any]:
         return self.get_tier(level).params

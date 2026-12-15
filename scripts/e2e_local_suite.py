@@ -1076,12 +1076,13 @@ async def run_all_scenarios(runner: E2ERunner) -> dict[str, Any]:
             )
             assert r_l3.status_code == 200
             assert r_l3.headers["X-Router-Level"] == "L3"
+            assert r_l3.headers["X-Router-Effort"] == "medium"
             st1 = await runner.upstream_stats(client)
             last_req = st1["last_chat_request"]
             assert last_req["model"] == "z-ai/glm-5.3"
-            assert last_req["reasoning"] is None, f"reasoning.enabled=False was not stripped: {last_req}"
+            assert last_req["reasoning"] == {"effort": "medium"}, f"Unexpected reasoning payload: {last_req}"
             assert last_req["max_tokens"] == 32768, f"Expected auto max_tokens=32768, got {last_req['max_tokens']}"
-            return "classify-only (0 LLM calls), smart-router/L3 auto max_tokens=32768 & reasoning strip"
+            return "classify-only (0 LLM calls), smart-router/L3 auto max_tokens=32768 & effort='medium'"
 
         await runner.check("21. Virtual models (classify-only, smart-router/L3) & auto max_tokens", t_virtual_models_and_reasoning_strip())
 

@@ -33,6 +33,7 @@ from app.providers.prompt_cache import (
     needs_explicit_cache_control,
     strip_cache_control_from_messages,
 )
+from app.providers.reasoning import apply_effort_to_payload, effective_effort_for_model
 from app.routing.policy import PolicyViolation, enforce_route_policy
 from app.schemas.openai import ChatCompletionRequest
 from app.schemas.router import (
@@ -1643,16 +1644,70 @@ def _adapt_payload_for_model(
     return adapted
 
 
-def _build_upstream_payload(body, route, session_id, config, provider) -> dict:
-    """Build the upstream provider payload with tier params and max_tokens."""
+def _resolve_tier_effort_and_fallbacks(config, level: str) -> tuple[str | None, list[str], list[str | None]]:
+    """Resolve (primary_effort, fallback_models, fallback_efforts) for a tier."""
+    routing = getattr(config, "routing", None)
+    if routing is None:
+        return None, [], []
+    primary_effort = routing.get_effort(level) if hasattr(routing, "get_effort") else None
+    if hasattr(routing, "get_fallback_specs"):
+        specs = routing.get_fallback_specs(level)
+        fb_models = [m for m, _ in specs]
+        fb_efforts: list[str | None] = [e for _, e in specs]
+        return primary_effort, fb_models, fb_efforts
+    fb_models = list(routing.get_fallbacks(level)) if hasattr(routing, "get_fallbacks") else []
+    return primary_effort, fb_models, [primary_effort] * len(fb_models)
+
+
+def _resolve_used_effort(
+    model_used: str,
+    primary_model: str,
+    primary_effort: str | None,
+    fallback_models: list[str],
+    fallback_efforts: list[str | None] | None,
+    config,
+) -> str | None:
+    """Resolve the effective effort applied for ``model_used``."""
+    raw_effort = primary_effort
+    if model_used != primary_model and fallback_efforts:
+        for fb_model, fb_eff in zip(fallback_models, fallback_efforts, strict=False):
+            if fb_model == model_used:
+                raw_effort = fb_eff
+                break
+    mandatory = getattr(getattr(config, "provider", None), "reasoning_mandatory_models", None) or ()
+    return effective_effort_for_model(model_used, raw_effort, mandatory)
+
+
+def _build_upstream_payload(
+    body, route, session_id, config, provider,
+    *, effort: str | None = None, base_url: str | None = None,
+) -> dict:
+    """Build the upstream provider payload with tier params, effort, and max_tokens."""
     payload = body.model_dump(exclude={"router"}, exclude_none=True)
     _strip_model_postfix_from_messages(payload.get("messages", []))
-    _strip_reasoning_disable(payload, route, config)
     payload["model"] = route.model
     apply_prompt_cache_features(payload, session_id, config)
     for key, val in route.params.items():
         if key not in payload or payload.get(key) is None:
             payload[key] = val
+
+    routing = getattr(config, "routing", None)
+    resolved_effort = effort
+    if resolved_effort is None:
+        resolved_effort = getattr(route, "effort", None)
+    if resolved_effort is None and routing is not None and hasattr(routing, "get_effort"):
+        resolved_effort = routing.get_effort(route.level.value)
+
+    effective_base_url = base_url or getattr(getattr(config, "provider", None), "base_url", None)
+    mandatory = getattr(getattr(config, "provider", None), "reasoning_mandatory_models", None) or ()
+    apply_effort_to_payload(
+        payload,
+        model=route.model,
+        effort=resolved_effort,
+        base_url=effective_base_url,
+        mandatory_models=mandatory,
+    )
+
     _apply_max_tokens(payload, route, config, provider)
     if body.stream:
         payload.setdefault("stream_options", {})["include_usage"] = True
@@ -1668,6 +1723,11 @@ async def _forward_to_provider(
     config = request.app.state.config.get()
     provider = request.app.state.provider
 
+    primary_effort, fallbacks, fallback_efforts = _resolve_tier_effort_and_fallbacks(
+        config, route.level.value
+    )
+    route.effort = primary_effort
+
     # Langfuse: attach session/route context to the trace (propagated to
     # all spans, including the upstream generation observations).
     # propagate_attributes is a context manager — entered with `with` so
@@ -1680,6 +1740,7 @@ async def _forward_to_provider(
             "classification_source": getattr(getattr(route, "classification", None), "source", None) and route.classification.source.value,
             "session_source": session_source.value if session_source else None,
             "router_version": getattr(request.app.state, "version", None),
+            "effort": primary_effort,
         },
     ):
         budget_result = await _check_budget(request, body, route, session_id, config)
@@ -1687,10 +1748,16 @@ async def _forward_to_provider(
             if isinstance(budget_result, JSONResponse):
                 return budget_result
             route = budget_result  # downgraded route
+            primary_effort, fallbacks, fallback_efforts = _resolve_tier_effort_and_fallbacks(
+                config, route.level.value
+            )
+            route.effort = primary_effort
 
-        payload = _build_upstream_payload(body, route, session_id, config, provider)
-        fallbacks = config.routing.get_fallbacks(route.level.value)
         tier_base_url, tier_api_key = _resolve_tier_provider(config, route.level.value)
+        payload = _build_upstream_payload(
+            body, route, session_id, config, provider,
+            effort=primary_effort, base_url=tier_base_url,
+        )
         if deadline is None:
             deadline = _provider_deadline(config)
 
@@ -1701,11 +1768,13 @@ async def _forward_to_provider(
                     request, payload, body, route, fallbacks, session_id, session_source, pin, include_metadata, start,
                     redaction_key=redaction_key, tier_base_url=tier_base_url, tier_api_key=tier_api_key,
                     deadline=deadline, tried_models=tried_models,
+                    primary_effort=primary_effort, fallback_efforts=fallback_efforts,
                 )
             return await _handle_non_stream(
                 request, payload, body, route, fallbacks, session_id, session_source, pin, include_metadata, start,
                 redaction_key=redaction_key, tier_base_url=tier_base_url, tier_api_key=tier_api_key,
                 deadline=deadline, tried_models=tried_models,
+                primary_effort=primary_effort, fallback_efforts=fallback_efforts,
             )
         finally:
             router_active_requests.dec()
@@ -1753,6 +1822,7 @@ async def _handle_non_stream(
     request, payload, body, route, fallbacks, session_id, session_source, pin, include_metadata, start,
     redaction_key=None, tier_base_url=None, tier_api_key=None, deadline=None,
     tried_models: set[str] | None = None,
+    primary_effort=None, fallback_efforts=None,
 ):
     """Handle non-streaming request."""
     provider = request.app.state.provider
@@ -1769,6 +1839,7 @@ async def _handle_non_stream(
         payload, fallback_models=fallbacks, stream=False,
         base_url=tier_base_url, api_key=tier_api_key, deadline=deadline,
         payload_adapter=adapter, skip_models=seen_models or None,
+        primary_effort=primary_effort, fallback_efforts=fallback_efforts,
     )
     upstream_ms = int((time.monotonic() - upstream_start) * 1000)
     total_ms = int((time.monotonic() - start) * 1000)
@@ -1848,6 +1919,9 @@ async def _handle_non_stream(
     json_resp["model"] = f"smart-router/{route.level.value}"
 
     config = request.app.state.config.get()
+    effort_used = _resolve_used_effort(
+        model_used, route.model, primary_effort, fallbacks, fallback_efforts, config,
+    )
     prompt_tokens, completion_tokens = _apply_token_tracking(
         json_resp, pin, route, model_used, config)
 
@@ -1859,6 +1933,7 @@ async def _handle_non_stream(
         json_resp["router"] = {
             "level": route.level.value,
             "model": f"smart-router/{route.level.value}",
+            "effort": effort_used,
             "session_id": session_id,
             "turn": pin.turn_count if pin else 0,
             "classification_source": route.classification.source.value,
@@ -1867,7 +1942,10 @@ async def _handle_non_stream(
         }
 
     response = JSONResponse(content=json_resp)
-    _add_router_headers(response, route, session_id, session_source, pin, total_ms, fallback_used)
+    _add_router_headers(
+        response, route, session_id, session_source, pin, total_ms, fallback_used,
+        effort=effort_used,
+    )
     return response
 
 
@@ -2354,6 +2432,7 @@ async def _handle_stream(
     request, payload, body, route, fallbacks, session_id, session_source, pin, include_metadata, start,
     redaction_key=None, tier_base_url=None, tier_api_key=None, deadline=None,
     tried_models: set[str] | None = None,
+    primary_effort=None, fallback_efforts=None,
 ):
     """Handle streaming request — pass through SSE chunks with pre-content recovery."""
     provider = request.app.state.provider
@@ -2370,6 +2449,7 @@ async def _handle_stream(
         payload, fallback_models=fallbacks, stream=True,
         base_url=tier_base_url, api_key=tier_api_key, deadline=deadline,
         payload_adapter=adapter, skip_models=seen_models or None,
+        primary_effort=primary_effort, fallback_efforts=fallback_efforts,
     )
 
     if error and stream_resp is None:
@@ -2586,7 +2666,10 @@ async def _handle_stream(
                             from_level=old_level.value, to_level=new_route.level.value,
                             model=new_route.model,
                         )
-                        retry_fallbacks = list(_config.routing.get_fallbacks(new_route.level.value) or [])
+                        r_effort, retry_fallbacks, r_fb_efforts = _resolve_tier_effort_and_fallbacks(
+                            _config, new_route.level.value
+                        )
+                        new_route.effort = r_effort
                         r_base_url, r_api_key = _resolve_tier_provider(_config, new_route.level.value)
 
                         def esc_adapter(m, p, _r=new_route):
@@ -2601,6 +2684,7 @@ async def _handle_stream(
                             retry_payload, fallback_models=retry_fallbacks, stream=True,
                             base_url=r_base_url, api_key=r_api_key, deadline=deadline,
                             payload_adapter=esc_adapter, skip_models=_tried_models,
+                            primary_effort=r_effort, fallback_efforts=r_fb_efforts,
                         )
                         if retry_error or new_resp is None:
                             _tried_models.add(new_route.model)
@@ -2826,11 +2910,17 @@ async def _handle_stream(
             router_active_requests.dec()
             await _safe_aclose(stream_resp)
 
+    effort_used = _resolve_used_effort(
+        model_used, route.model, primary_effort, fallbacks, fallback_efforts, config,
+    )
     response = StreamingResponse(
         stream_generator(),
         media_type="text/event-stream",
     )
-    _add_router_headers(response, route, session_id, session_source, pin, total_ms, fallback_used)
+    _add_router_headers(
+        response, route, session_id, session_source, pin, total_ms, fallback_used,
+        effort=effort_used,
+    )
     return response
 
 
@@ -2844,10 +2934,15 @@ async def _safe_aclose(resp) -> None:
         logger.debug("router.stream.aclose_failed")
 
 
-def _add_router_headers(response, route, session_id, session_source, pin, total_ms, fallback_used):
+def _add_router_headers(
+    response, route, session_id, session_source, pin, total_ms, fallback_used,
+    *, effort: str | None = None,
+):
     """Add X-Router-* headers to the response."""
     response.headers["X-Router-Level"] = route.level.value
     response.headers["X-Router-Model"] = f"smart-router/{route.level.value}"
+    if effort:
+        response.headers["X-Router-Effort"] = effort
     response.headers["X-Router-Session-Id"] = session_id or ""
     response.headers["X-Router-Session-Source"] = session_source.value if session_source else "none"
     response.headers["X-Router-Session-Turn"] = str(pin.turn_count if pin else 0)

@@ -35,7 +35,7 @@ def _get_allowed_models(settings) -> set[str]:
         if tier.model:
             allowed.add(tier.model)
         for fb in tier.fallbacks:
-            allowed.add(fb)
+            allowed.add(fb.model if hasattr(fb, "model") else fb)
     # Add explicit passthrough allowlist
     for m in getattr(settings.routing, "passthrough_model_allowlist", []):
         allowed.add(m)

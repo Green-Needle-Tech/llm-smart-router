@@ -40,7 +40,7 @@ async def list_models(request: Request):
                     "owned_by": "router",
                     "tier": level,
                 })
-            for fb in tier.fallbacks:
+            for fb in config.routing.get_fallbacks(level):
                 models.append({
                     "id": fb,
                     "object": "model",

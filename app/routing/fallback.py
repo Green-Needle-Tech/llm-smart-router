@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from app.providers.reasoning import apply_effort_to_payload
 from app.telemetry import langfuse_tracing
 from app.telemetry.logging import get_logger
 from app.telemetry.metrics import router_provider_retries_total
@@ -140,6 +141,8 @@ class FallbackExecutor:
         deadline: float | None = None,
         payload_adapter: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
         skip_models: set[str] | None = None,
+        primary_effort: str | None = None,
+        fallback_efforts: list[str | None] | None = None,
     ) -> tuple[dict | None, httpx.Response | None, str, bool, str | None]:
         """Try primary, then fallbacks, with per-model retries.
 
@@ -156,15 +159,21 @@ class FallbackExecutor:
         can no longer hang for the sum of every model's timeout.
         """
         skip = skip_models or set()
-        models_to_try: list[str] = []
+        fb_list = list(fallback_models)
+        fb_effs = list(fallback_efforts) if fallback_efforts is not None else [primary_effort] * len(fb_list)
+        if len(fb_effs) < len(fb_list):
+            fb_effs.extend([primary_effort] * (len(fb_list) - len(fb_effs)))
+        raw_chain: list[tuple[str, str | None]] = [(primary_model, primary_effort), *zip(fb_list, fb_effs, strict=False)]
+        chain: list[tuple[str, str | None]] = []
         seen_in_chain: set[str] = set()
-        for m in [primary_model, *list(fallback_models)]:
+        for m, eff in raw_chain:
             if m and m not in seen_in_chain and m not in skip:
                 seen_in_chain.add(m)
-                models_to_try.append(m)
+                chain.append((m, eff))
 
         last_error: str | None = None
         effective_base_url = (base_url or self.config.provider.base_url).rstrip("/")
+        mandatory_models = getattr(self.config.provider, "reasoning_mandatory_models", None) or ()
         chain_started = time.monotonic()
         attempts: list[dict[str, Any]] = []
         max_retries = self.config.provider.max_retries
@@ -173,15 +182,16 @@ class FallbackExecutor:
         logger.info(
             "fallback_chain_start",
             primary_model=primary_model,
-            fallback_models=list(fallback_models),
-            chain_depth=len(models_to_try),
+            primary_effort=primary_effort,
+            fallback_models=fb_list,
+            chain_depth=len(chain),
             stream=stream,
             base_url=effective_base_url,
             deadline_seconds=round(remaining_budget, 3) if remaining_budget is not None else None,
             max_retries=max_retries,
         )
 
-        for i, model in enumerate(models_to_try):
+        for i, (model, model_effort) in enumerate(chain):
             is_fallback_model = model != primary_model
             stripped_max_tokens = False
             retry = 0
@@ -204,10 +214,17 @@ class FallbackExecutor:
                 if stripped_max_tokens:
                     request_payload.pop("max_tokens", None)
                     request_payload.pop("max_completion_tokens", None)
-
+                applied_effort = apply_effort_to_payload(
+                    request_payload,
+                    model=model,
+                    effort=model_effort,
+                    base_url=effective_base_url,
+                    mandatory_models=mandatory_models,
+                )
                 attempt_started = time.monotonic()
                 attempt_record: dict[str, Any] = {
                     "model": model,
+                    "effort": applied_effort,
                     "chain_position": i + 1,
                     "retry": retry,
                     "timeout_seconds": attempt_timeout,

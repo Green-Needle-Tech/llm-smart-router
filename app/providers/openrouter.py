@@ -58,6 +58,8 @@ class OpenRouterAdapter(ProviderAdapter):
         deadline: float | None = None,
         payload_adapter=None,
         skip_models: set[str] | None = None,
+        primary_effort: str | None = None,
+        fallback_efforts: list[str | None] | None = None,
     ) -> tuple[dict | None, httpx.Response | None, str, bool, str | None]:
         """Execute a chat completion with fallback chain.
 
@@ -88,6 +90,8 @@ class OpenRouterAdapter(ProviderAdapter):
             deadline=deadline,
             payload_adapter=payload_adapter,
             skip_models=skip_models,
+            primary_effort=primary_effort,
+            fallback_efforts=fallback_efforts,
         )
 
     async def list_models(self) -> list[dict]:
